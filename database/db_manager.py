@@ -185,11 +185,15 @@ def get_all_contacts() -> list[dict]:
 
 def delete_all_contacts() -> None:
     with get_connection() as conn:
+        # Remove any campaign recipients that reference contacts to satisfy FK
+        conn.execute("DELETE FROM campaign_recipients WHERE contact_id IS NOT NULL")
         conn.execute("DELETE FROM contacts")
 
 
 def delete_contact(contact_id: int) -> None:
     with get_connection() as conn:
+        # Remove campaign recipients referencing this contact first to avoid FK errors
+        conn.execute("DELETE FROM campaign_recipients WHERE contact_id = ?", (contact_id,))
         conn.execute("DELETE FROM contacts WHERE id = ?", (contact_id,))
 
 

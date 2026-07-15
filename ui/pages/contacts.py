@@ -216,6 +216,7 @@ class ContactsPage(QWidget):
         btn_add = self._import_btn("➕  Ajouter", self._add_contact)
         btn_csv = self._import_btn("📂  Importer CSV", self._import_csv)
         btn_xlsx = self._import_btn("📊  Importer XLSX", self._import_xlsx)
+        btn_delete = self._import_btn("🗑  Supprimer", self._delete_selected)
         btn_clear = QPushButton("🗑  Effacer tout")
         btn_clear.clicked.connect(self._clear_all)
         btn_clear.setFixedHeight(34)
@@ -231,6 +232,7 @@ class ContactsPage(QWidget):
         header.addWidget(btn_add)
         header.addWidget(btn_csv)
         header.addWidget(btn_xlsx)
+        header.addWidget(btn_delete)
         header.addWidget(btn_clear)
         layout.addLayout(header)
 
@@ -255,6 +257,7 @@ class ContactsPage(QWidget):
         self._table.horizontalHeader().setStretchLastSection(True)
         self._table.verticalHeader().setVisible(False)
         self._table.setSelectionBehavior(QTableView.SelectionBehavior.SelectRows)
+        self._table.setSelectionMode(QTableView.SelectionMode.ExtendedSelection)
         self._table.setEditTriggers(QTableView.EditTrigger.NoEditTriggers)
         self._table.setAlternatingRowColors(False)
         layout.addWidget(self._table)
@@ -373,6 +376,39 @@ class ContactsPage(QWidget):
         if reply == QMessageBox.StandardButton.Yes:
             db.delete_all_contacts()
             self._load_contacts()
+
+    def _delete_selected(self):
+        sel = self._table.selectionModel().selectedRows()
+        if not sel:
+            QMessageBox.information(self, "Aucune sélection", "Veuillez sélectionner au moins un contact.")
+            return
+
+        ids = []
+        model: ContactTableModel = self._proxy_model.sourceModel()
+        for idx in sel:
+            src = self._proxy_model.mapToSource(idx)
+            try:
+                contact = model.get_contact(src.row())
+                cid = int(contact.get("id", 0))
+                if cid:
+                    ids.append(cid)
+            except Exception:
+                continue
+
+        if not ids:
+            QMessageBox.information(self, "Erreur", "Impossible de déterminer l'ID des contacts sélectionnés.")
+            return
+
+        reply = QMessageBox.question(
+            self, "Confirmer", f"Supprimer {len(ids)} contact(s) sélectionné(s) ?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+
+        for cid in ids:
+            db.delete_contact(cid)
+        self._load_contacts()
 
     def get_column_names(self) -> list[str]:
         """Return available column names for template variables."""
