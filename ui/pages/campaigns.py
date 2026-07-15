@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
 from core.device_manager import DeviceManager, DeviceInfo, DeviceWorker
 from core.campaign_engine import CampaignEngine, CampaignProgress
 from core.template_engine import extract_variables, render, find_unknown_variables
+from core.sms_pdu import count_parts
 from database import db_manager as db
 
 
@@ -223,7 +224,7 @@ class CampaignEditor(QFrame):
             self._warn_label.hide()
 
         char_count = len(text)
-        sms_count = max(1, (char_count + 159) // 160)
+        sms_count = count_parts(text) if text else 1
         self._sms_info.setText(f"{char_count} caractères • {sms_count} SMS")
         self._on_preview()
 
@@ -489,7 +490,7 @@ class CampaignsPage(QWidget):
         rendered = render(template, ctx)
         self._preview_text.setText(rendered or "Saisissez un message…")
         n = len(rendered)
-        sms_n = max(1, (n + 159) // 160)
+        sms_n = count_parts(rendered) if rendered else 1
         self._char_label.setText(f"{n} caractères • {sms_n} SMS par destinataire")
 
     def _launch_campaign(self):

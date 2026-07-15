@@ -7,6 +7,8 @@ import logging
 import time
 from typing import Callable
 
+from core.sms_pdu import build_message_pdus
+
 try:
     import serial
     import serial.tools.list_ports
@@ -107,23 +109,33 @@ class SerialPort:
         return response.strip()
 
     def send_sms(self, phone: str, message: str) -> str:
-        """Send a single SMS. Returns modem confirmation string."""
-        self.send_command("AT+CMGF=1")                      # text mode
-        self.send_command(f'AT+CMGS="{phone}"',
-                          wait_for=">", timeout=10.0)        # prompt
-        # Send message text + Ctrl-Z
-        payload = message.encode("utf-8") + b"\x1a"
-        self._log(">", message + " [CTRL-Z]")
-        self._write(payload)
-        response = self._read_until(
-            terminator=b"+CMGS:",
-            error_markers=(b"ERROR",),
-            timeout=30.0
-        )
-        self._log("<", response.strip())
-        if "ERROR" in response:
-            raise ATError(f"SMS send failed: {response.strip()}")
-        return response.strip()
+        """
+        Send an SMS via PDU mode. Messages longer than one segment (160
+        GSM 7-bit chars / 70 UCS-2 chars) are automatically split into
+        concatenated parts (UDH) that the recipient's phone reassembles.
+        Returns the last part's modem confirmation string.
+        """
+        self.send_command("AT+CMGF=0")  # PDU mode
+        pdus = build_message_pdus(phone, message)
+        last_response = ""
+        for seq, (pdu_hex, tpdu_len) in enumerate(pdus, start=1):
+            self.send_command(f"AT+CMGS={tpdu_len}",
+                              wait_for=">", timeout=10.0)  # prompt
+            payload = pdu_hex.encode("ascii") + b"\x1a"
+            self._log(">", f"[PDU {seq}/{len(pdus)}] {pdu_hex} [CTRL-Z]")
+            self._write(payload)
+            response = self._read_until(
+                terminator=b"+CMGS:",
+                error_markers=(b"ERROR",),
+                timeout=30.0
+            )
+            self._log("<", response.strip())
+            if "ERROR" in response:
+                raise ATError(
+                    f"SMS send failed (part {seq}/{len(pdus)}): {response.strip()}"
+                )
+            last_response = response.strip()
+        return last_response
 
     def ping(self) -> bool:
         """Return True if modem responds to AT."""
