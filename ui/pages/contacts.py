@@ -38,7 +38,7 @@ class ContactTableModel(QAbstractTableModel):
         self._contacts = contacts
         self._extra_cols: list[str] = []
         if contacts:
-            fixed = {"id", "phone"}
+            fixed = {"id", "phone", "group_id"}
             self._extra_cols = [k for k in contacts[0] if k not in fixed]
         self._headers = self.FIXED_COLS + [c.capitalize() for c in self._extra_cols]
 
@@ -82,13 +82,14 @@ class ContactTableModel(QAbstractTableModel):
 # ── Column mapping dialog ──────────────────────────────────────────────────────
 
 class ColumnMappingDialog(QDialog):
-    """Let user map CSV columns → phone + optional variables."""
+    """Let user map CSV columns → phone + optional variables, and assign a group."""
 
-    def __init__(self, columns: list[str], parent=None):
+    def __init__(self, columns: list[str], existing_groups: list[str] | None = None, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Mappage des colonnes")
         self.setMinimumWidth(420)
         self._columns = columns
+        self._existing_groups = existing_groups or []
         self._combos: dict[str, QComboBox] = {}
         self._build()
 
@@ -114,6 +115,14 @@ class ColumnMappingDialog(QDialog):
                 break
         self._combos["phone"] = combo
         form.addRow("📞  Numéro de téléphone *", combo)
+
+        self._group_combo = QComboBox()
+        self._group_combo.setEditable(True)
+        self._group_combo.addItem("")
+        for g in self._existing_groups:
+            self._group_combo.addItem(g)
+        form.addRow("🏷  Groupe (existant ou nouveau)", self._group_combo)
+
         layout.addLayout(form)
 
         self._btn_box = QDialogButtonBox(
@@ -126,17 +135,21 @@ class ColumnMappingDialog(QDialog):
     def get_mapping(self) -> dict[str, str]:
         return {k: c.currentText() for k, c in self._combos.items()}
 
+    def get_group_name(self) -> str:
+        return self._group_combo.currentText().strip()
+
 
 # ── Manual contact dialog ──────────────────────────────────────────────────────
 
 class AddContactDialog(QDialog):
     """Add a single recipient manually, matching the existing variable columns."""
 
-    def __init__(self, existing_columns: list[str], parent=None):
+    def __init__(self, existing_columns: list[str], existing_groups: list[str] | None = None, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Ajouter un contact")
         self.setMinimumWidth(380)
         self._fields: dict[str, QLineEdit] = {}
+        self._existing_groups = existing_groups or []
         self._build(existing_columns)
 
     def _build(self, existing_columns: list[str]):
@@ -152,13 +165,20 @@ class AddContactDialog(QDialog):
         self._fields["phone"] = phone_input
         form.addRow("📞  Téléphone *", phone_input)
 
-        extra_cols = [c for c in existing_columns if c not in ("phone", "id")]
+        extra_cols = [c for c in existing_columns if c not in ("phone", "id", "group_id", "groupe")]
         if not extra_cols:
             extra_cols = ["nom"]
         for col in extra_cols:
             inp = QLineEdit()
             self._fields[col] = inp
             form.addRow(f"{col.capitalize()}", inp)
+
+        self._group_combo = QComboBox()
+        self._group_combo.setEditable(True)
+        self._group_combo.addItem("")
+        for g in self._existing_groups:
+            self._group_combo.addItem(g)
+        form.addRow("🏷  Groupe", self._group_combo)
 
         layout.addLayout(form)
 
@@ -186,6 +206,9 @@ class AddContactDialog(QDialog):
         contact = {k: v.text().strip() for k, v in self._fields.items()}
         contact["phone"] = normalize_phone(contact["phone"])
         return {k: v for k, v in contact.items() if v}
+
+    def get_group_name(self) -> str:
+        return self._group_combo.currentText().strip()
 
 
 # ── Contacts Page ─────────────────────────────────────────────────────────────
@@ -236,7 +259,10 @@ class ContactsPage(QWidget):
         header.addWidget(btn_clear)
         layout.addLayout(header)
 
-        # Search bar
+        # Search bar + group filter
+        search_row = QHBoxLayout()
+        search_row.setSpacing(10)
+
         self._search = QLineEdit()
         self._search.setPlaceholderText("🔍  Rechercher par numéro ou nom…")
         self._search.setStyleSheet("""
@@ -244,7 +270,17 @@ class ContactsPage(QWidget):
                         border-radius: 8px; padding: 8px 12px; color: #e2e8f0; }
         """)
         self._search.textChanged.connect(self._on_search)
-        layout.addWidget(self._search)
+        search_row.addWidget(self._search, 1)
+
+        self._group_filter = QComboBox()
+        self._group_filter.setStyleSheet(
+            "background: #1e293b; border: 1px solid #334155; border-radius: 8px;"
+            "padding: 6px 10px; color: #e2e8f0; min-width: 180px;"
+        )
+        self._group_filter.currentIndexChanged.connect(self._on_group_filter_change)
+        search_row.addWidget(self._group_filter)
+
+        layout.addLayout(search_row)
 
         # Table
         self._table = QTableView()
@@ -275,7 +311,25 @@ class ContactsPage(QWidget):
         return btn
 
     def _load_contacts(self):
-        self._contacts = db.get_all_contacts()
+        self._refresh_group_filter()
+        gid = self._group_filter.currentData()
+        self._contacts = db.get_all_contacts(group_id=gid)
+        self._refresh_table()
+
+    def _refresh_group_filter(self):
+        current = self._group_filter.currentData() if self._group_filter.count() else None
+        self._group_filter.blockSignals(True)
+        self._group_filter.clear()
+        self._group_filter.addItem("Tous les groupes", None)
+        for g in db.get_all_groups():
+            self._group_filter.addItem(f"{g['name']} ({g['contact_count']})", g["id"])
+        idx = self._group_filter.findData(current)
+        self._group_filter.setCurrentIndex(idx if idx >= 0 else 0)
+        self._group_filter.blockSignals(False)
+
+    def _on_group_filter_change(self):
+        gid = self._group_filter.currentData()
+        self._contacts = db.get_all_contacts(group_id=gid)
         self._refresh_table()
 
     def _refresh_table(self):
@@ -322,12 +376,15 @@ class ContactsPage(QWidget):
             return
 
         # Column mapping
-        dlg = ColumnMappingDialog(columns, self)
+        existing_groups = [g["name"] for g in db.get_all_groups()]
+        dlg = ColumnMappingDialog(columns, existing_groups, self)
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
 
         mapping = dlg.get_mapping()
         phone_col = mapping["phone"]
+        group_name = dlg.get_group_name()
+        group_id = db.get_or_create_group(group_name) if group_name else None
 
         # Build contacts list
         records = []
@@ -347,7 +404,7 @@ class ContactsPage(QWidget):
         if dupes:
             msg += f"\n{len(dupes)} doublons ignorés."
 
-        db.insert_contacts(valid)
+        db.insert_contacts(valid, group_id=group_id)
         self._load_contacts()
 
         # Store column names for template engine
@@ -357,7 +414,8 @@ class ContactsPage(QWidget):
         QMessageBox.information(self, "Importation terminée", msg)
 
     def _add_contact(self):
-        dlg = AddContactDialog(self.get_column_names(), self)
+        existing_groups = [g["name"] for g in db.get_all_groups()]
+        dlg = AddContactDialog(self.get_column_names(), existing_groups, self)
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
         contact = dlg.get_contact()
@@ -365,7 +423,9 @@ class ContactsPage(QWidget):
             return
         default_code = db.get_setting("default_country_code", "+235")
         contact["phone"] = apply_default_country_code(contact["phone"], default_code)
-        db.insert_contacts([contact])
+        group_name = dlg.get_group_name()
+        group_id = db.get_or_create_group(group_name) if group_name else None
+        db.insert_contacts([contact], group_id=group_id)
         self._load_contacts()
 
     def _clear_all(self):
@@ -413,6 +473,6 @@ class ContactsPage(QWidget):
     def get_column_names(self) -> list[str]:
         """Return available column names for template variables."""
         if self._contacts:
-            fixed = {"id", "phone"}
+            fixed = {"id", "phone", "group_id", "groupe"}
             return ["phone"] + [k for k in self._contacts[0] if k not in fixed]
         return ["phone"]

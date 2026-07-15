@@ -33,9 +33,10 @@ def _btn(text: str, color: str = "#3b82f6", hover: str = "#2563eb") -> QPushButt
 class CampaignEditor(QFrame):
     """Left panel: compose message and set campaign options."""
 
-    def __init__(self, on_preview, parent=None):
+    def __init__(self, on_preview, on_group_change=None, parent=None):
         super().__init__(parent)
         self._on_preview = on_preview
+        self._on_group_change = on_group_change
         self._available_vars: list[str] = []
         self.setStyleSheet("background: #1e293b; border-radius: 12px; border: 1px solid #334155;")
         self._build()
@@ -56,6 +57,20 @@ class CampaignEditor(QFrame):
             "padding: 8px 12px; color: #e2e8f0;"
         )
         layout.addWidget(self._name_input)
+
+        # Recipient group
+        lbl_group = QLabel("Destinataires")
+        lbl_group.setStyleSheet("color: #94a3b8; font-size: 12px; margin-top: 6px;")
+        layout.addWidget(lbl_group)
+        self._group_combo = QComboBox()
+        self._group_combo.setStyleSheet(
+            "background: #0f172a; border: 1px solid #334155; border-radius: 8px;"
+            "padding: 6px 10px; color: #e2e8f0;"
+        )
+        self._group_combo.currentIndexChanged.connect(
+            lambda: self._on_group_change() if self._on_group_change else None
+        )
+        layout.addWidget(self._group_combo)
 
         # Template editor
         lbl2 = QLabel("Message template")
@@ -162,6 +177,20 @@ class CampaignEditor(QFrame):
             placeholder = QListWidgetItem("Aucun appareil prêt — connectez-en un dans 'Appareils'.")
             placeholder.setFlags(Qt.ItemFlag.NoItemFlags)
             self._device_list.addItem(placeholder)
+
+    def set_groups(self, groups: list[dict]):
+        current = self._group_combo.currentData() if self._group_combo.count() else None
+        self._group_combo.blockSignals(True)
+        self._group_combo.clear()
+        self._group_combo.addItem("Tous les contacts", None)
+        for g in groups:
+            self._group_combo.addItem(f"{g['name']} ({g['contact_count']})", g["id"])
+        idx = self._group_combo.findData(current)
+        self._group_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        self._group_combo.blockSignals(False)
+
+    def get_selected_group(self) -> int | None:
+        return self._group_combo.currentData()
 
     def get_selected_devices(self) -> list[str]:
         ports = []
@@ -356,7 +385,8 @@ class CampaignsPage(QWidget):
         splitter.setStyleSheet("QSplitter::handle { background: #334155; }")
 
         # Editor
-        self._editor = CampaignEditor(on_preview=self._update_preview)
+        self._editor = CampaignEditor(on_preview=self._update_preview,
+                                      on_group_change=self._on_group_change)
         splitter.addWidget(self._editor)
 
         # Right panel
@@ -411,6 +441,7 @@ class CampaignsPage(QWidget):
         splitter.setSizes([600, 500])
         layout.addWidget(splitter, 1)
 
+        self._refresh_groups()
         self._load_preview_contacts()
         self._load_columns()
         self._refresh_devices()
@@ -418,24 +449,32 @@ class CampaignsPage(QWidget):
     def _refresh_devices(self):
         self._editor.set_devices(self._dm.get_all_infos())
 
+    def _refresh_groups(self):
+        self._editor.set_groups(db.get_all_groups())
+
     def on_device_update(self, info: DeviceInfo):
         self._refresh_devices()
 
+    def _on_group_change(self):
+        self._load_preview_contacts()
+        self._load_columns()
+        self._update_preview()
+
     def _load_columns(self):
-        contacts = db.get_all_contacts()
+        contacts = db.get_all_contacts(group_id=self._editor.get_selected_group())
         if contacts:
-            fixed = {"id", "phone"}
+            fixed = {"id", "phone", "group_id"}
             cols = ["phone"] + [k for k in contacts[0] if k not in fixed]
             self._editor.set_available_vars(cols)
 
     def _load_preview_contacts(self):
-        contacts = db.get_all_contacts()[:20]
+        contacts = db.get_all_contacts(group_id=self._editor.get_selected_group())[:20]
         self._preview_combo.clear()
         self._preview_contacts = contacts
         for c in contacts:
             label = c.get("phone", "")
             for k, v in c.items():
-                if k not in ("id", "phone") and v:
+                if k not in ("id", "phone", "group_id") and v:
                     label = f"{v} ({c['phone']})"
                     break
             self._preview_combo.addItem(label)
@@ -464,9 +503,11 @@ class CampaignsPage(QWidget):
             QMessageBox.warning(self, "Message vide", "Le message ne peut pas être vide.")
             return
 
-        contacts = db.get_all_contacts()
+        group_id = self._editor.get_selected_group()
+        contacts = db.get_all_contacts(group_id=group_id)
         if not contacts:
-            QMessageBox.warning(self, "Aucun contact", "Importez des contacts d'abord.")
+            msg = "Aucun contact dans ce groupe." if group_id else "Importez des contacts d'abord."
+            QMessageBox.warning(self, "Aucun contact", msg)
             return
 
         selected_ports = self._editor.get_selected_devices()
@@ -481,9 +522,17 @@ class CampaignsPage(QWidget):
             return
 
         # Confirm
+        if group_id:
+            group_label = next(
+                (g["name"] for g in db.get_all_groups() if g["id"] == group_id),
+                "groupe sélectionné"
+            )
+        else:
+            group_label = "tous les contacts"
         reply = QMessageBox.question(
             self, "Confirmer le lancement",
-            f"Envoyer '{name}' à {len(contacts)} contacts via {len(devices)} appareil(s) ?",
+            f"Envoyer '{name}' à {len(contacts)} contacts ({group_label}) "
+            f"via {len(devices)} appareil(s) ?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
         )
         if reply != QMessageBox.StandardButton.Yes:
@@ -497,7 +546,7 @@ class CampaignsPage(QWidget):
         )
         recipients = []
         for c in contacts:
-            ctx = {k: v for k, v in c.items() if k not in ("id",)}
+            ctx = {k: v for k, v in c.items() if k not in ("id", "group_id")}
             msg = render(template, ctx)
             recipients.append({
                 "contact_id": c.get("id"),
@@ -518,6 +567,7 @@ class CampaignsPage(QWidget):
     def _refresh_campaigns(self):
         campaigns = db.get_all_campaigns()
         self._campaign_list.refresh(campaigns, self._stop_campaign)
+        self._refresh_groups()
         self._load_preview_contacts()
         self._load_columns()
 

@@ -54,10 +54,17 @@ def init_db() -> None:
                 updated_at TEXT DEFAULT (datetime('now'))
             );
 
+            CREATE TABLE IF NOT EXISTS groups (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE,
+                created_at TEXT DEFAULT (datetime('now'))
+            );
+
             CREATE TABLE IF NOT EXISTS contacts (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 phone TEXT NOT NULL,
                 data TEXT NOT NULL DEFAULT '{}',
+                group_id INTEGER REFERENCES groups(id) ON DELETE SET NULL,
                 created_at TEXT DEFAULT (datetime('now'))
             );
 
@@ -109,7 +116,48 @@ def init_db() -> None:
             CREATE INDEX IF NOT EXISTS idx_cr_campaign ON campaign_recipients(campaign_id);
             CREATE INDEX IF NOT EXISTS idx_cr_status ON campaign_recipients(status);
         """)
+        # Migration: databases created before the "groups" feature existed
+        # won't have this column yet.
+        cols = {row["name"] for row in conn.execute("PRAGMA table_info(contacts)").fetchall()}
+        if "group_id" not in cols:
+            conn.execute("ALTER TABLE contacts ADD COLUMN group_id INTEGER REFERENCES groups(id)")
     logger.info("Database initialized at %s", get_db_path())
+
+
+# ─── Groups ───────────────────────────────────────────────────────────────────
+
+def create_group(name: str) -> int:
+    with get_connection() as conn:
+        cur = conn.execute("INSERT INTO groups (name) VALUES (?)", (name.strip(),))
+        return cur.lastrowid  # type: ignore
+
+
+def get_or_create_group(name: str) -> int:
+    name = name.strip()
+    with get_connection() as conn:
+        row = conn.execute("SELECT id FROM groups WHERE name = ?", (name,)).fetchone()
+        if row:
+            return row["id"]
+        cur = conn.execute("INSERT INTO groups (name) VALUES (?)", (name,))
+        return cur.lastrowid  # type: ignore
+
+
+def get_all_groups() -> list[dict]:
+    with get_connection() as conn:
+        rows = conn.execute("""
+            SELECT g.id, g.name, COUNT(c.id) AS contact_count
+            FROM groups g
+            LEFT JOIN contacts c ON c.group_id = g.id
+            GROUP BY g.id
+            ORDER BY g.name
+        """).fetchall()
+        return [dict(r) for r in rows]
+
+
+def delete_group(group_id: int) -> None:
+    with get_connection() as conn:
+        conn.execute("UPDATE contacts SET group_id = NULL WHERE group_id = ?", (group_id,))
+        conn.execute("DELETE FROM groups WHERE id = ?", (group_id,))
 
 
 # ─── Settings ─────────────────────────────────────────────────────────────────
@@ -162,19 +210,34 @@ def delete_device(port: str) -> None:
 
 # ─── Contacts ─────────────────────────────────────────────────────────────────
 
-def insert_contacts(contacts: list[dict]) -> int:
+def insert_contacts(contacts: list[dict], group_id: int | None = None) -> int:
     """Bulk insert contacts. Each dict must have 'phone' and optional extra fields stored as JSON."""
     import json
-    rows = [(c["phone"], json.dumps({k: v for k, v in c.items() if k != "phone"})) for c in contacts]
+    rows = [
+        (c["phone"], json.dumps({k: v for k, v in c.items() if k != "phone"}), group_id)
+        for c in contacts
+    ]
     with get_connection() as conn:
-        conn.executemany("INSERT INTO contacts (phone, data) VALUES (?, ?)", rows)
+        conn.executemany(
+            "INSERT INTO contacts (phone, data, group_id) VALUES (?, ?, ?)", rows
+        )
     return len(rows)
 
 
-def get_all_contacts() -> list[dict]:
+def get_all_contacts(group_id: int | None = None) -> list[dict]:
     import json
     with get_connection() as conn:
-        rows = conn.execute("SELECT * FROM contacts ORDER BY id").fetchall()
+        query = """
+            SELECT c.*, g.name AS groupe
+            FROM contacts c
+            LEFT JOIN groups g ON g.id = c.group_id
+        """
+        params: tuple = ()
+        if group_id is not None:
+            query += " WHERE c.group_id = ?"
+            params = (group_id,)
+        query += " ORDER BY c.id"
+        rows = conn.execute(query, params).fetchall()
         result = []
         for r in rows:
             d = dict(r)
