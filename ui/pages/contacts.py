@@ -16,7 +16,9 @@ from PySide6.QtWidgets import (
 )
 
 from database import db_manager as db
-from utils.validators import validate_contacts, is_valid_phone, normalize_phone
+from utils.validators import (
+    validate_contacts, is_valid_phone, normalize_phone, apply_default_country_code,
+)
 
 try:
     import pandas as pd
@@ -333,8 +335,9 @@ class ContactsPage(QWidget):
                     contact[col] = str(row.get(col, "")).strip()
             records.append(contact)
 
-        # Validate
-        valid, invalid, dupes = validate_contacts(records)
+        # Validate — numbers without a country code get the default one prepended
+        default_code = db.get_setting("default_country_code", "+235")
+        valid, invalid, dupes = validate_contacts(records, default_country_code=default_code)
         msg = f"{len(valid)} contacts valides importés."
         if invalid:
             msg += f"\n{len(invalid)} numéros invalides ignorés."
@@ -357,6 +360,8 @@ class ContactsPage(QWidget):
         contact = dlg.get_contact()
         if not contact.get("phone"):
             return
+        default_code = db.get_setting("default_country_code", "+235")
+        contact["phone"] = apply_default_country_code(contact["phone"], default_code)
         db.insert_contacts([contact])
         self._load_contacts()
 

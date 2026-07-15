@@ -75,6 +75,23 @@ class SettingsPage(QWidget):
         serial_note.setWordWrap(True)
         layout.addWidget(serial_note)
 
+        # Phone number defaults
+        grp_phone, form_phone = _group("Numéros de téléphone")
+        self._country_code_input = QLineEdit()
+        self._country_code_input.setPlaceholderText("+235")
+        self._country_code_input.setText(db.get_setting("default_country_code", "+235"))
+        self._country_code_input.setStyleSheet(INPUT_STYLE)
+        form_phone.addRow("Code pays par défaut", self._country_code_input)
+        layout.addWidget(grp_phone)
+
+        phone_note = QLabel(
+            "Ajouté automatiquement aux numéros importés (CSV/XLSX) ou ajoutés "
+            "manuellement qui n'ont pas déjà un indicatif international."
+        )
+        phone_note.setStyleSheet("color: #64748b; font-size: 11px;")
+        phone_note.setWordWrap(True)
+        layout.addWidget(phone_note)
+
         # Campaign defaults
         grp_camp, form_camp = _group("Campagnes (par défaut)")
         self._delay_spin = QSpinBox()
@@ -126,14 +143,20 @@ class SettingsPage(QWidget):
         layout.addStretch()
 
     def _save(self):
+        code = self._country_code_input.text().strip() or "+235"
+        if not code.startswith("+"):
+            code = f"+{code}"
+
         db.set_setting("serial_baudrate", str(self._baud_spin.value()))
         db.set_setting("serial_timeout", str(self._timeout_spin.value()))
+        db.set_setting("default_country_code", code)
         db.set_setting("campaign_delay", str(self._delay_spin.value()))
         db.set_setting("campaign_retry", str(self._retry_spin.value()))
+        self._country_code_input.setText(code)
         self._dm.update_serial_settings(self._baud_spin.value(), self._timeout_spin.value())
         QMessageBox.information(
             self, "Réglages enregistrés",
             "Les réglages ont été sauvegardés.\nLe débit/timeout s'appliquera aux prochaines "
-            "connexions d'appareils, et les délais/tentatives seront les valeurs par défaut "
-            "des nouvelles campagnes."
+            "connexions d'appareils, le code pays aux prochains imports/ajouts de contacts, "
+            "et les délais/tentatives seront les valeurs par défaut des nouvelles campagnes."
         )
