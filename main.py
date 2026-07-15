@@ -15,20 +15,19 @@ from database.db_manager import init_db
 from ui.main_window import MainWindow
 
 # ── Logging ────────────────────────────────────────────────────────────────────
+# Ensure log directory exists before creating handlers
+log_dir = Path.home() / ".sms_campaign_manager"
+log_dir.mkdir(parents=True, exist_ok=True)
+log_file = log_dir / "app.log"
+
 logging.basicConfig(
     level=logging.DEBUG,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     handlers=[
         logging.StreamHandler(sys.stdout),
-        logging.FileHandler(
-            Path.home() / ".sms_campaign_manager" / "app.log",
-            encoding="utf-8",
-        ),
+        logging.FileHandler(str(log_file), encoding="utf-8"),
     ],
 )
-
-# Make sure log directory exists
-(Path.home() / ".sms_campaign_manager").mkdir(parents=True, exist_ok=True)
 
 logger = logging.getLogger(__name__)
 
