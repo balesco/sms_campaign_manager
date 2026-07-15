@@ -1,0 +1,377 @@
+"""
+Contacts Page – import, view, and manage recipient contacts.
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from PySide6.QtCore import Qt, QSortFilterProxyModel, QAbstractTableModel, QModelIndex
+from PySide6.QtGui import QFont, QColor
+from PySide6.QtWidgets import (
+    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
+    QTableView, QHeaderView, QFileDialog, QMessageBox,
+    QDialog, QComboBox, QFormLayout, QDialogButtonBox,
+    QLineEdit, QFrame, QSizePolicy,
+)
+
+from database import db_manager as db
+from utils.validators import validate_contacts, is_valid_phone, normalize_phone
+
+try:
+    import pandas as pd
+    PANDAS_OK = True
+except ImportError:
+    PANDAS_OK = False
+
+
+# ── Contact table model ────────────────────────────────────────────────────────
+
+class ContactTableModel(QAbstractTableModel):
+
+    FIXED_COLS = ["ID", "Téléphone"]
+
+    def __init__(self, contacts: list[dict], parent=None):
+        super().__init__(parent)
+        self._contacts = contacts
+        self._extra_cols: list[str] = []
+        if contacts:
+            fixed = {"id", "phone"}
+            self._extra_cols = [k for k in contacts[0] if k not in fixed]
+        self._headers = self.FIXED_COLS + [c.capitalize() for c in self._extra_cols]
+
+    def rowCount(self, parent=QModelIndex()) -> int:
+        return len(self._contacts)
+
+    def columnCount(self, parent=QModelIndex()) -> int:
+        return len(self._headers)
+
+    def data(self, index: QModelIndex, role=Qt.ItemDataRole.DisplayRole):
+        if not index.isValid():
+            return None
+        row = self._contacts[index.row()]
+        col = index.column()
+        if role == Qt.ItemDataRole.DisplayRole:
+            if col == 0:
+                return str(row.get("id", ""))
+            if col == 1:
+                return row.get("phone", "")
+            key = self._extra_cols[col - 2] if col - 2 < len(self._extra_cols) else ""
+            return str(row.get(key, ""))
+        if role == Qt.ItemDataRole.ForegroundRole:
+            return QColor("#e2e8f0")
+        if role == Qt.ItemDataRole.BackgroundRole:
+            return QColor("#1e293b") if index.row() % 2 == 0 else QColor("#263348")
+        return None
+
+    def headerData(self, section, orientation, role=Qt.ItemDataRole.DisplayRole):
+        if role == Qt.ItemDataRole.DisplayRole and orientation == Qt.Orientation.Horizontal:
+            return self._headers[section] if section < len(self._headers) else ""
+        return None
+
+    def get_contact(self, row: int) -> dict:
+        return self._contacts[row]
+
+    def get_columns(self) -> list[str]:
+        fixed = ["phone"]
+        return fixed + self._extra_cols
+
+
+# ── Column mapping dialog ──────────────────────────────────────────────────────
+
+class ColumnMappingDialog(QDialog):
+    """Let user map CSV columns → phone + optional variables."""
+
+    def __init__(self, columns: list[str], parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Mappage des colonnes")
+        self.setMinimumWidth(420)
+        self._columns = columns
+        self._combos: dict[str, QComboBox] = {}
+        self._build()
+
+    def _build(self):
+        layout = QVBoxLayout(self)
+        layout.setSpacing(16)
+        layout.setContentsMargins(24, 20, 24, 20)
+
+        info = QLabel("Associez la colonne 'Numéro de téléphone'.\nLes autres colonnes seront des variables.")
+        info.setStyleSheet("color: #94a3b8; font-size: 12px;")
+        layout.addWidget(info)
+
+        form = QFormLayout()
+        form.setSpacing(10)
+
+        combo = QComboBox()
+        for c in self._columns:
+            combo.addItem(c)
+        # Auto-select likely phone column
+        for i, c in enumerate(self._columns):
+            if any(kw in c.lower() for kw in ("phone", "tel", "mobile", "numéro", "numero", "gsm")):
+                combo.setCurrentIndex(i)
+                break
+        self._combos["phone"] = combo
+        form.addRow("📞  Numéro de téléphone *", combo)
+        layout.addLayout(form)
+
+        self._btn_box = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        self._btn_box.accepted.connect(self.accept)
+        self._btn_box.rejected.connect(self.reject)
+        layout.addWidget(self._btn_box)
+
+    def get_mapping(self) -> dict[str, str]:
+        return {k: c.currentText() for k, c in self._combos.items()}
+
+
+# ── Manual contact dialog ──────────────────────────────────────────────────────
+
+class AddContactDialog(QDialog):
+    """Add a single recipient manually, matching the existing variable columns."""
+
+    def __init__(self, existing_columns: list[str], parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Ajouter un contact")
+        self.setMinimumWidth(380)
+        self._fields: dict[str, QLineEdit] = {}
+        self._build(existing_columns)
+
+    def _build(self, existing_columns: list[str]):
+        layout = QVBoxLayout(self)
+        layout.setSpacing(14)
+        layout.setContentsMargins(24, 20, 24, 20)
+
+        form = QFormLayout()
+        form.setSpacing(10)
+
+        phone_input = QLineEdit()
+        phone_input.setPlaceholderText("+23566000000")
+        self._fields["phone"] = phone_input
+        form.addRow("📞  Téléphone *", phone_input)
+
+        extra_cols = [c for c in existing_columns if c not in ("phone", "id")]
+        if not extra_cols:
+            extra_cols = ["nom"]
+        for col in extra_cols:
+            inp = QLineEdit()
+            self._fields[col] = inp
+            form.addRow(f"{col.capitalize()}", inp)
+
+        layout.addLayout(form)
+
+        self._error_label = QLabel()
+        self._error_label.setStyleSheet("color: #f87171; font-size: 11px;")
+        self._error_label.hide()
+        layout.addWidget(self._error_label)
+
+        btn_box = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        btn_box.accepted.connect(self._on_accept)
+        btn_box.rejected.connect(self.reject)
+        layout.addWidget(btn_box)
+
+    def _on_accept(self):
+        phone = self._fields["phone"].text().strip()
+        if not is_valid_phone(phone):
+            self._error_label.setText("Numéro de téléphone invalide.")
+            self._error_label.show()
+            return
+        self.accept()
+
+    def get_contact(self) -> dict:
+        contact = {k: v.text().strip() for k, v in self._fields.items()}
+        contact["phone"] = normalize_phone(contact["phone"])
+        return {k: v for k, v in contact.items() if v}
+
+
+# ── Contacts Page ─────────────────────────────────────────────────────────────
+
+class ContactsPage(QWidget):
+
+    def __init__(self, device_manager, campaign_engine, signals, **kwargs):
+        super().__init__()
+        self._contacts: list[dict] = []
+        self._column_names: list[str] = []
+        self._build_ui()
+        self._load_contacts()
+
+    def _build_ui(self):
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(32, 28, 32, 28)
+        layout.setSpacing(20)
+
+        # Header
+        header = QHBoxLayout()
+        title = QLabel("Contacts")
+        title.setFont(QFont("Segoe UI", 20, QFont.Weight.Bold))
+        title.setStyleSheet("color: #f1f5f9;")
+
+        self._count_label = QLabel("0 contact(s)")
+        self._count_label.setStyleSheet("color: #64748b; font-size: 13px;")
+
+        btn_add = self._import_btn("➕  Ajouter", self._add_contact)
+        btn_csv = self._import_btn("📂  Importer CSV", self._import_csv)
+        btn_xlsx = self._import_btn("📊  Importer XLSX", self._import_xlsx)
+        btn_clear = QPushButton("🗑  Effacer tout")
+        btn_clear.clicked.connect(self._clear_all)
+        btn_clear.setFixedHeight(34)
+        btn_clear.setStyleSheet("""
+            QPushButton { background: #ef4444; color: white; border-radius: 7px;
+                          font-weight: bold; padding: 0 12px; }
+            QPushButton:hover { background: #dc2626; }
+        """)
+
+        header.addWidget(title)
+        header.addWidget(self._count_label)
+        header.addStretch()
+        header.addWidget(btn_add)
+        header.addWidget(btn_csv)
+        header.addWidget(btn_xlsx)
+        header.addWidget(btn_clear)
+        layout.addLayout(header)
+
+        # Search bar
+        self._search = QLineEdit()
+        self._search.setPlaceholderText("🔍  Rechercher par numéro ou nom…")
+        self._search.setStyleSheet("""
+            QLineEdit { background: #1e293b; border: 1px solid #334155;
+                        border-radius: 8px; padding: 8px 12px; color: #e2e8f0; }
+        """)
+        self._search.textChanged.connect(self._on_search)
+        layout.addWidget(self._search)
+
+        # Table
+        self._table = QTableView()
+        self._table.setStyleSheet("""
+            QTableView { background: #1e293b; border: 1px solid #334155;
+                         border-radius: 10px; gridline-color: #334155; }
+            QHeaderView::section { background: #0f172a; color: #94a3b8;
+                                   padding: 8px; border: none; font-weight: bold; }
+        """)
+        self._table.horizontalHeader().setStretchLastSection(True)
+        self._table.verticalHeader().setVisible(False)
+        self._table.setSelectionBehavior(QTableView.SelectionBehavior.SelectRows)
+        self._table.setEditTriggers(QTableView.EditTrigger.NoEditTriggers)
+        self._table.setAlternatingRowColors(False)
+        layout.addWidget(self._table)
+
+    @staticmethod
+    def _import_btn(text: str, slot) -> QPushButton:
+        btn = QPushButton(text)
+        btn.clicked.connect(slot)
+        btn.setFixedHeight(34)
+        btn.setStyleSheet("""
+            QPushButton { background: #3b82f6; color: white; border-radius: 7px;
+                          font-weight: bold; padding: 0 12px; }
+            QPushButton:hover { background: #2563eb; }
+        """)
+        return btn
+
+    def _load_contacts(self):
+        self._contacts = db.get_all_contacts()
+        self._refresh_table()
+
+    def _refresh_table(self):
+        self._count_label.setText(f"{len(self._contacts)} contact(s)")
+        model = ContactTableModel(self._contacts)
+        proxy = QSortFilterProxyModel()
+        proxy.setSourceModel(model)
+        proxy.setFilterCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        proxy.setFilterKeyColumn(-1)
+        self._table.setModel(proxy)
+        self._proxy_model = proxy
+        self._table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+
+    def _on_search(self, text: str):
+        if hasattr(self, "_proxy_model"):
+            self._proxy_model.setFilterFixedString(text)
+
+    def _import_csv(self):
+        if not PANDAS_OK:
+            QMessageBox.critical(self, "Erreur", "pandas n'est pas installé.")
+            return
+        path, _ = QFileDialog.getOpenFileName(self, "Importer CSV", "", "CSV (*.csv)")
+        if path:
+            self._import_file(path, "csv")
+
+    def _import_xlsx(self):
+        if not PANDAS_OK:
+            QMessageBox.critical(self, "Erreur", "pandas / openpyxl ne sont pas installés.")
+            return
+        path, _ = QFileDialog.getOpenFileName(self, "Importer XLSX", "", "Excel (*.xlsx *.xls)")
+        if path:
+            self._import_file(path, "xlsx")
+
+    def _import_file(self, path: str, fmt: str):
+        try:
+            if fmt == "csv":
+                df = pd.read_csv(path, dtype=str)
+            else:
+                df = pd.read_excel(path, dtype=str)
+            df.columns = [c.strip().lower() for c in df.columns]
+            columns = list(df.columns)
+        except Exception as exc:
+            QMessageBox.critical(self, "Erreur", f"Impossible de lire le fichier:\n{exc}")
+            return
+
+        # Column mapping
+        dlg = ColumnMappingDialog(columns, self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+
+        mapping = dlg.get_mapping()
+        phone_col = mapping["phone"]
+
+        # Build contacts list
+        records = []
+        for _, row in df.iterrows():
+            contact = {"phone": str(row.get(phone_col, "")).strip()}
+            for col in columns:
+                if col != phone_col:
+                    contact[col] = str(row.get(col, "")).strip()
+            records.append(contact)
+
+        # Validate
+        valid, invalid, dupes = validate_contacts(records)
+        msg = f"{len(valid)} contacts valides importés."
+        if invalid:
+            msg += f"\n{len(invalid)} numéros invalides ignorés."
+        if dupes:
+            msg += f"\n{len(dupes)} doublons ignorés."
+
+        db.insert_contacts(valid)
+        self._load_contacts()
+
+        # Store column names for template engine
+        extra = [c for c in columns if c != phone_col]
+        self._column_names = ["phone"] + extra
+
+        QMessageBox.information(self, "Importation terminée", msg)
+
+    def _add_contact(self):
+        dlg = AddContactDialog(self.get_column_names(), self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        contact = dlg.get_contact()
+        if not contact.get("phone"):
+            return
+        db.insert_contacts([contact])
+        self._load_contacts()
+
+    def _clear_all(self):
+        reply = QMessageBox.question(
+            self, "Confirmer", "Supprimer tous les contacts ?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+        )
+        if reply == QMessageBox.StandardButton.Yes:
+            db.delete_all_contacts()
+            self._load_contacts()
+
+    def get_column_names(self) -> list[str]:
+        """Return available column names for template variables."""
+        if self._contacts:
+            fixed = {"id", "phone"}
+            return ["phone"] + [k for k in self._contacts[0] if k not in fixed]
+        return ["phone"]
