@@ -196,6 +196,9 @@ class MainWindow(QMainWindow):
             btn.setChecked(btn is clicked_btn)
             if btn is clicked_btn:
                 self._stack.setCurrentIndex(i)
+                page = self._pages[i]
+                if hasattr(page, "on_page_shown"):
+                    page.on_page_shown()
 
     def _on_device_update(self, info: DeviceInfo):
         count = len([w for w in self.device_manager._workers.values() if w.info.status == "ready"])

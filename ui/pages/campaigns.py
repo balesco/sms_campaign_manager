@@ -472,6 +472,13 @@ class CampaignsPage(QWidget):
         self._load_columns()
         self._refresh_devices()
 
+    def on_page_shown(self):
+        """Called by MainWindow whenever this tab becomes visible — contacts
+        or groups may have changed on the Contacts page in the meantime."""
+        self._refresh_groups()
+        self._load_preview_contacts()
+        self._load_columns()
+
     def _refresh_devices(self):
         self._editor.set_devices(self._dm.get_all_infos())
 
