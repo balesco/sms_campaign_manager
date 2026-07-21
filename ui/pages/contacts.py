@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QTableView, QHeaderView, QFileDialog, QMessageBox,
     QDialog, QComboBox, QFormLayout, QDialogButtonBox,
-    QLineEdit, QFrame, QSizePolicy,
+    QLineEdit, QFrame, QSizePolicy, QListWidget, QListWidgetItem, QInputDialog,
 )
 
 from database import db_manager as db
@@ -211,6 +211,115 @@ class AddContactDialog(QDialog):
         return self._group_combo.currentText().strip()
 
 
+# ── Group management dialog ────────────────────────────────────────────────────
+
+class GroupManagerDialog(QDialog):
+    """Rename or delete existing groups. Deleting a group never deletes its
+    contacts — they simply become ungrouped."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Gérer les groupes")
+        self.setMinimumSize(420, 380)
+        self._changed = False
+        self._build()
+        self._reload()
+
+    def _build(self):
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(24, 20, 24, 20)
+        layout.setSpacing(12)
+
+        info = QLabel(
+            "Renommer ou supprimer un groupe. Supprimer un groupe ne supprime "
+            "pas ses contacts — ils redeviennent simplement 'sans groupe'."
+        )
+        info.setWordWrap(True)
+        info.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        layout.addWidget(info)
+
+        self._list = QListWidget()
+        self._list.setStyleSheet("""
+            QListWidget { background: #0f172a; border: 1px solid #334155;
+                          border-radius: 8px; color: #e2e8f0; }
+            QListWidget::item { padding: 6px; }
+            QListWidget::item:selected { background: rgba(59,130,246,0.25); }
+        """)
+        layout.addWidget(self._list, 1)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+        rename_btn = QPushButton("✏️  Renommer")
+        rename_btn.clicked.connect(self._rename_selected)
+        rename_btn.setStyleSheet(
+            "QPushButton { background: #3b82f6; color: white; border-radius: 7px; padding: 8px 14px; }"
+            "QPushButton:hover { background: #2563eb; }"
+        )
+        delete_btn = QPushButton("🗑  Supprimer")
+        delete_btn.clicked.connect(self._delete_selected)
+        delete_btn.setStyleSheet(
+            "QPushButton { background: #ef4444; color: white; border-radius: 7px; padding: 8px 14px; }"
+            "QPushButton:hover { background: #dc2626; }"
+        )
+        btn_row.addWidget(rename_btn)
+        btn_row.addWidget(delete_btn)
+        btn_row.addStretch()
+        layout.addLayout(btn_row)
+
+        close_box = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        close_box.rejected.connect(self.accept)
+        layout.addWidget(close_box)
+
+    def _reload(self):
+        self._list.clear()
+        for g in db.get_all_groups():
+            item = QListWidgetItem(f"{g['name']}  ({g['contact_count']} contact(s))")
+            item.setData(Qt.ItemDataRole.UserRole, (g["id"], g["name"]))
+            self._list.addItem(item)
+        if self._list.count() == 0:
+            placeholder = QListWidgetItem("Aucun groupe pour l'instant.")
+            placeholder.setFlags(Qt.ItemFlag.NoItemFlags)
+            self._list.addItem(placeholder)
+
+    def _selected_group(self):
+        item = self._list.currentItem()
+        if not item or not item.data(Qt.ItemDataRole.UserRole):
+            QMessageBox.information(self, "Aucune sélection", "Sélectionnez un groupe dans la liste.")
+            return None
+        return item.data(Qt.ItemDataRole.UserRole)
+
+    def _rename_selected(self):
+        sel = self._selected_group()
+        if not sel:
+            return
+        gid, name = sel
+        new_name, ok = QInputDialog.getText(self, "Renommer le groupe", "Nouveau nom :", text=name)
+        new_name = new_name.strip()
+        if ok and new_name and new_name != name:
+            db.rename_group(gid, new_name)
+            self._changed = True
+            self._reload()
+
+    def _delete_selected(self):
+        sel = self._selected_group()
+        if not sel:
+            return
+        gid, name = sel
+        reply = QMessageBox.question(
+            self, "Confirmer",
+            f"Supprimer le groupe « {name} » ?\nLes contacts resteront, "
+            f"mais ne seront plus rattachés à aucun groupe.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+        )
+        if reply == QMessageBox.StandardButton.Yes:
+            db.delete_group(gid)
+            self._changed = True
+            self._reload()
+
+    def has_changes(self) -> bool:
+        return self._changed
+
+
 # ── Contacts Page ─────────────────────────────────────────────────────────────
 
 class ContactsPage(QWidget):
@@ -239,6 +348,7 @@ class ContactsPage(QWidget):
         btn_add = self._import_btn("➕  Ajouter", self._add_contact)
         btn_csv = self._import_btn("📂  Importer CSV", self._import_csv)
         btn_xlsx = self._import_btn("📊  Importer XLSX", self._import_xlsx)
+        btn_groups = self._import_btn("🏷  Groupes", self._manage_groups)
         btn_delete = self._import_btn("🗑  Supprimer", self._delete_selected)
         btn_clear = QPushButton("🗑  Effacer tout")
         btn_clear.clicked.connect(self._clear_all)
@@ -255,6 +365,7 @@ class ContactsPage(QWidget):
         header.addWidget(btn_add)
         header.addWidget(btn_csv)
         header.addWidget(btn_xlsx)
+        header.addWidget(btn_groups)
         header.addWidget(btn_delete)
         header.addWidget(btn_clear)
         layout.addLayout(header)
@@ -427,6 +538,12 @@ class ContactsPage(QWidget):
         group_id = db.get_or_create_group(group_name) if group_name else None
         db.insert_contacts([contact], group_id=group_id)
         self._load_contacts()
+
+    def _manage_groups(self):
+        dlg = GroupManagerDialog(self)
+        dlg.exec()
+        if dlg.has_changes():
+            self._load_contacts()
 
     def _clear_all(self):
         reply = QMessageBox.question(

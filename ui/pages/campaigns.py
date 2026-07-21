@@ -270,7 +270,7 @@ class CampaignList(QFrame):
         scroll.setWidget(self._inner)
         layout.addWidget(scroll)
 
-    def refresh(self, campaigns: list[dict], on_stop):
+    def refresh(self, campaigns: list[dict], callbacks: dict):
         # Clear existing
         while self._inner_layout.count() > 1:
             item = self._inner_layout.takeAt(0)
@@ -279,11 +279,21 @@ class CampaignList(QFrame):
         self._campaign_widgets.clear()
 
         for camp in campaigns:
-            card = self._make_card(camp, on_stop)
+            card = self._make_card(camp, callbacks)
             self._campaign_widgets[camp["id"]] = card
             self._inner_layout.insertWidget(0, card)
 
-    def _make_card(self, camp: dict, on_stop) -> QFrame:
+    @staticmethod
+    def _action_btn(text: str, color: str, hover: str) -> QPushButton:
+        b = QPushButton(text)
+        b.setFixedHeight(28)
+        b.setStyleSheet(f"""
+            QPushButton {{ background: {color}; color: white; border-radius: 6px; font-size: 11px; }}
+            QPushButton:hover {{ background: {hover}; }}
+        """)
+        return b
+
+    def _make_card(self, camp: dict, callbacks: dict) -> QFrame:
         card = QFrame()
         card.setStyleSheet("background: #0f172a; border-radius: 10px; border: 1px solid #334155;")
         cl = QVBoxLayout(card)
@@ -297,7 +307,8 @@ class CampaignList(QFrame):
 
         status_colors = {
             "running": "#34d399", "completed": "#60a5fa",
-            "failed": "#f87171", "draft": "#94a3b8", "cancelled": "#64748b"
+            "failed": "#f87171", "draft": "#94a3b8", "cancelled": "#64748b",
+            "paused": "#fbbf24",
         }
         status_lbl = QLabel(camp["status"].capitalize())
         status_lbl.setStyleSheet(f"color: {status_colors.get(camp['status'], '#94a3b8')}; font-size: 11px;")
@@ -326,16 +337,30 @@ class CampaignList(QFrame):
         info.setStyleSheet("color: #64748b; font-size: 11px;")
         cl.addWidget(info)
 
-        if camp["status"] == "running":
-            stop_btn = QPushButton("⏹  Arrêter")
-            stop_btn.setFixedHeight(28)
-            stop_btn.setStyleSheet("""
-                QPushButton { background: #ef4444; color: white; border-radius: 6px; font-size: 11px; }
-                QPushButton:hover { background: #dc2626; }
-            """)
-            stop_btn.clicked.connect(lambda: on_stop(camp["id"]))
-            cl.addWidget(stop_btn)
+        status = camp["status"]
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(6)
 
+        if status == "running":
+            pause_btn = self._action_btn("⏸  Pause", "#f59e0b", "#d97706")
+            pause_btn.clicked.connect(lambda: callbacks["pause"](camp["id"]))
+            stop_btn = self._action_btn("⏹  Annuler", "#ef4444", "#dc2626")
+            stop_btn.clicked.connect(lambda: callbacks["stop"](camp["id"]))
+            btn_row.addWidget(pause_btn)
+            btn_row.addWidget(stop_btn)
+        elif status in ("paused", "cancelled", "failed"):
+            resume_btn = self._action_btn("▶  Reprendre", "#34d399", "#10b981")
+            resume_btn.clicked.connect(lambda: callbacks["resume"](camp["id"]))
+            del_btn = self._action_btn("🗑  Supprimer", "#475569", "#64748b")
+            del_btn.clicked.connect(lambda: callbacks["delete"](camp["id"]))
+            btn_row.addWidget(resume_btn)
+            btn_row.addWidget(del_btn)
+        else:  # completed / draft
+            del_btn = self._action_btn("🗑  Supprimer", "#475569", "#64748b")
+            del_btn.clicked.connect(lambda: callbacks["delete"](camp["id"]))
+            btn_row.addWidget(del_btn)
+
+        cl.addLayout(btn_row)
         return card
 
     def update_progress(self, prog: CampaignProgress):
@@ -561,18 +586,52 @@ class CampaignsPage(QWidget):
         QMessageBox.information(self, "Campagne lancée",
                                 f"Campagne #{campaign_id} démarrée avec {len(recipients)} messages.")
 
+    def _pause_campaign(self, campaign_id: int):
+        self._ce.pause_campaign(campaign_id)
+        QTimer.singleShot(500, self._refresh_campaigns)
+
+    def _resume_campaign(self, campaign_id: int):
+        # Resume with whatever devices are ready right now — not necessarily
+        # the ones originally selected, since a lot may have changed since.
+        if not self._dm.get_ready_devices():
+            QMessageBox.warning(
+                self, "Aucun appareil connecté",
+                "Connectez au moins un appareil GSM prêt avant de reprendre cette campagne."
+            )
+            return
+        self._ce.resume_campaign(campaign_id)
+        QTimer.singleShot(500, self._refresh_campaigns)
+
     def _stop_campaign(self, campaign_id: int):
         self._ce.stop_campaign(campaign_id)
         QTimer.singleShot(500, self._refresh_campaigns)
 
+    def _delete_campaign(self, campaign_id: int):
+        reply = QMessageBox.question(
+            self, "Confirmer la suppression",
+            "Supprimer cette campagne et tout son historique d'envoi ? Cette action est irréversible.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        if self._ce.is_running(campaign_id):
+            self._ce.stop_campaign(campaign_id)
+        db.delete_campaign(campaign_id)
+        self._refresh_campaigns()
+
     def _refresh_campaigns(self):
         campaigns = db.get_all_campaigns()
-        self._campaign_list.refresh(campaigns, self._stop_campaign)
+        self._campaign_list.refresh(campaigns, {
+            "pause": self._pause_campaign,
+            "resume": self._resume_campaign,
+            "stop": self._stop_campaign,
+            "delete": self._delete_campaign,
+        })
         self._refresh_groups()
         self._load_preview_contacts()
         self._load_columns()
 
     def on_campaign_progress(self, prog: CampaignProgress):
         self._campaign_list.update_progress(prog)
-        if prog.status in ("completed", "cancelled", "failed"):
+        if prog.status in ("completed", "cancelled", "failed", "paused"):
             QTimer.singleShot(1000, self._refresh_campaigns)

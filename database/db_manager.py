@@ -160,6 +160,11 @@ def delete_group(group_id: int) -> None:
         conn.execute("DELETE FROM groups WHERE id = ?", (group_id,))
 
 
+def rename_group(group_id: int, new_name: str) -> None:
+    with get_connection() as conn:
+        conn.execute("UPDATE groups SET name = ? WHERE id = ?", (new_name.strip(), group_id))
+
+
 # ─── Settings ─────────────────────────────────────────────────────────────────
 
 def get_setting(key: str, default: str = "") -> str:
@@ -301,6 +306,20 @@ def get_campaign(campaign_id: int) -> dict | None:
 def delete_campaign(campaign_id: int) -> None:
     with get_connection() as conn:
         conn.execute("DELETE FROM campaigns WHERE id = ?", (campaign_id,))
+
+
+def get_campaign_counts(campaign_id: int) -> tuple[int, int]:
+    """Recompute (sent, failed) straight from the recipient rows — this is
+    the source of truth, so progress numbers can never drift after a
+    pause/resume or an interrupted session."""
+    with get_connection() as conn:
+        row = conn.execute("""
+            SELECT
+                SUM(CASE WHEN status = 'sent' THEN 1 ELSE 0 END) AS sent,
+                SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed
+            FROM campaign_recipients WHERE campaign_id = ?
+        """, (campaign_id,)).fetchone()
+        return (row["sent"] or 0, row["failed"] or 0)
 
 
 # ─── Campaign Recipients ───────────────────────────────────────────────────────

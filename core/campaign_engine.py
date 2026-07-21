@@ -29,7 +29,7 @@ class CampaignProgress:
     pending: int
     messages_per_minute: float
     estimated_seconds: float
-    status: str  # running / completed / failed / cancelled
+    status: str  # running / paused / completed / failed / cancelled
 
     @property
     def percent(self) -> float:
@@ -47,6 +47,10 @@ class CampaignEngine:
     Each device pulls jobs from a shared queue in its own thread, so sending
     happens truly in parallel. If a device disconnects, its unfinished job is
     put back on the queue so another device can pick it up.
+
+    A campaign can be paused or cancelled mid-flight, and resumed later —
+    resuming simply re-runs the campaign, which only ever picks up recipients
+    still in 'pending' or 'retry' status, so nothing is re-sent or lost.
     """
 
     def __init__(self, device_manager: DeviceManager,
@@ -54,14 +58,18 @@ class CampaignEngine:
         self._dm = device_manager
         self._on_progress = on_progress
         self._stop_events: dict[int, Event] = {}
+        self._stop_reason: dict[int, str] = {}  # campaign_id -> "paused" | "cancelled"
         self._active: dict[int, Thread] = {}
 
     # ── Public API ────────────────────────────────────────────────────────────
 
     def start_campaign(self, campaign_id: int, device_ports: list[str] | None = None) -> None:
+        """Start (or resume) a campaign. Only recipients still pending/retry
+        are sent — already-sent or permanently-failed ones are left alone."""
         if campaign_id in self._active:
             logger.warning("Campaign %d already running", campaign_id)
             return
+        self._stop_reason.pop(campaign_id, None)
         stop_event = Event()
         self._stop_events[campaign_id] = stop_event
         t = Thread(target=self._run_campaign, args=(campaign_id, device_ports, stop_event),
@@ -69,11 +77,29 @@ class CampaignEngine:
         self._active[campaign_id] = t
         t.start()
 
-    def stop_campaign(self, campaign_id: int) -> None:
+    def resume_campaign(self, campaign_id: int, device_ports: list[str] | None = None) -> None:
+        """Alias for start_campaign — resuming a paused/cancelled/failed
+        campaign is exactly the same operation as starting it."""
+        self.start_campaign(campaign_id, device_ports=device_ports)
+
+    def pause_campaign(self, campaign_id: int) -> None:
+        """Stop sending, but mark the campaign so it can be resumed later."""
+        self._stop_reason[campaign_id] = "paused"
         stop_event = self._stop_events.get(campaign_id)
         if stop_event:
             stop_event.set()
-        db.update_campaign_status(campaign_id, "cancelled")
+        else:
+            db.update_campaign_status(campaign_id, "paused")
+
+    def stop_campaign(self, campaign_id: int) -> None:
+        """Cancel the campaign. Recipients not yet sent stay 'pending' and
+        can still be picked up later via resume_campaign if desired."""
+        self._stop_reason[campaign_id] = "cancelled"
+        stop_event = self._stop_events.get(campaign_id)
+        if stop_event:
+            stop_event.set()
+        else:
+            db.update_campaign_status(campaign_id, "cancelled")
 
     def is_running(self, campaign_id: int) -> bool:
         t = self._active.get(campaign_id)
@@ -99,17 +125,16 @@ class CampaignEngine:
         for r in recipients:
             job_queue.put(dict(r))
 
-        counters = {"sent": campaign.get("sent", 0), "failed": campaign.get("failed", 0)}
-        counters_lock = Lock()
         start_time = time.time()
-
         running_ports: set[str] = set()
         running_lock = Lock()
         threads: list[Thread] = []
 
         def emit() -> None:
-            with counters_lock:
-                sent, failed = counters["sent"], counters["failed"]
+            # Counts are always re-derived from the DB (source of truth), so
+            # a pause/resume or a crash mid-send can never desync the numbers
+            # shown to the user from what actually happened to each recipient.
+            sent, failed = db.get_campaign_counts(campaign_id)
             elapsed = time.time() - start_time
             done = sent + failed
             mpm = (done / elapsed * 60) if elapsed > 0 else 0
@@ -143,7 +168,7 @@ class CampaignEngine:
                     except Empty:
                         break
 
-                    success, needs_reassign = self._process_job(
+                    needs_reassign = self._process_job(
                         device, job, max_retries, delay, stop_event
                     )
 
@@ -162,16 +187,6 @@ class CampaignEngine:
                                 job["id"], "failed", device_port=device.info.port,
                                 error="Nombre maximal de réaffectations dépassé",
                             )
-                            with counters_lock:
-                                counters["failed"] += 1
-                            emit()
-                        continue
-
-                    with counters_lock:
-                        if success:
-                            counters["sent"] += 1
-                        else:
-                            counters["failed"] += 1
                     emit()
             finally:
                 with running_lock:
@@ -219,15 +234,14 @@ class CampaignEngine:
         for t in threads:
             t.join(timeout=30)
 
+        sent, failed = db.get_campaign_counts(campaign_id)
         if stop_event.is_set():
-            final_status = "cancelled"
+            final_status = self._stop_reason.get(campaign_id, "cancelled")
         elif not job_queue.empty():
             final_status = "failed"
         else:
             final_status = "completed"
 
-        with counters_lock:
-            sent, failed = counters["sent"], counters["failed"]
         db.update_campaign_status(campaign_id, final_status, sent=sent, failed=failed)
 
         if self._on_progress:
@@ -243,6 +257,7 @@ class CampaignEngine:
 
         self._active.pop(campaign_id, None)
         self._stop_events.pop(campaign_id, None)
+        self._stop_reason.pop(campaign_id, None)
         logger.info("Campaign %d finished: sent=%d failed=%d status=%s",
                     campaign_id, sent, failed, final_status)
 
@@ -250,17 +265,27 @@ class CampaignEngine:
 
     def _process_job(self, device: DeviceWorker, job: dict,
                       max_retries: int, delay: float,
-                      stop_event: Event) -> tuple[bool, bool]:
-        """Send one job on `device`. Returns (success, needs_reassign)."""
+                      stop_event: Event) -> bool:
+        """
+        Send one job on `device`. Returns True if the job needs to be
+        reassigned to another device (this one died mid-send). Every terminal
+        outcome (sent / permanently failed) is written straight to the DB, so
+        the recipient's status is always the single source of truth — the
+        engine never needs to "remember" counts across a pause/resume.
+
+        If the campaign is being paused or cancelled mid-attempt, the
+        recipient is left exactly as it was (pending/retry) so the next
+        resume picks it up again — nothing is sent twice or silently dropped.
+        """
         recipient_id = job["id"]
         phone = job["phone"]
         message = job["message"]
 
         for attempt in range(max_retries):
             if stop_event.is_set():
-                return False, False
+                return False
             if device.info.status in ("disconnected", "error"):
-                return False, True
+                return True
 
             try:
                 device.send_sms(phone, message)
@@ -268,7 +293,7 @@ class CampaignEngine:
                 db.insert_log("INFO", f"SMS envoyé à {phone}", module="campaign",
                               device_port=device.info.port)
                 time.sleep(delay)
-                return True, False
+                return False
             except ATError as exc:
                 # Modem-level error (e.g. CMS/CME ERROR) — retry on the same device.
                 logger.warning("Attempt %d/%d (modem) for %s: %s",
@@ -281,7 +306,7 @@ class CampaignEngine:
                                                 device_port=device.info.port, error=str(exc))
                     db.insert_log("ERROR", f"Échec SMS vers {phone}: {exc}",
                                   module="campaign", device_port=device.info.port)
-                    return False, False
+                    return False
             except Exception as exc:
                 # Timeout, port disconnected, or any other connection loss —
                 # don't burn retries on a dead device, hand it to another one.
@@ -290,6 +315,6 @@ class CampaignEngine:
                 db.update_recipient_status(recipient_id, "retry", error=str(exc))
                 db.insert_log("ERROR", f"Erreur de connexion sur {device.info.port}: {exc}",
                               module="campaign", device_port=device.info.port)
-                return False, True
+                return True
 
-        return False, False
+        return False
