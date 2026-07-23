@@ -10,12 +10,14 @@ from PySide6.QtWidgets import (
     QTextEdit, QFrame, QScrollArea, QSplitter,
     QSpinBox, QLineEdit, QListWidget, QListWidgetItem,
     QProgressBar, QMessageBox, QSizePolicy, QComboBox,
+    QDialog, QTableWidget, QTableWidgetItem, QHeaderView,
 )
 
 from core.device_manager import DeviceManager, DeviceInfo, DeviceWorker
 from core.campaign_engine import CampaignEngine, CampaignProgress
 from core.template_engine import extract_variables, render, find_unknown_variables
 from core.sms_pdu import count_parts
+from utils.validators import is_valid_phone, normalize_phone
 from database import db_manager as db
 
 
@@ -319,8 +321,9 @@ class CampaignList(QFrame):
         cl.addLayout(header_row)
 
         total = camp.get("total", 0)
-        sent = camp.get("sent", 0)
-        failed = camp.get("failed", 0)
+        sent = camp.get("sent_count", camp.get("sent", 0))
+        failed = camp.get("failed_count", camp.get("failed", 0))
+        pending_count = camp.get("pending_count", 0)
         percent = int((sent + failed) / total * 100) if total > 0 else 0
 
         bar = QProgressBar()
@@ -348,14 +351,18 @@ class CampaignList(QFrame):
             stop_btn.clicked.connect(lambda: callbacks["stop"](camp["id"]))
             btn_row.addWidget(pause_btn)
             btn_row.addWidget(stop_btn)
-        elif status in ("paused", "cancelled", "failed"):
-            resume_btn = self._action_btn("▶  Reprendre", "#34d399", "#10b981")
-            resume_btn.clicked.connect(lambda: callbacks["resume"](camp["id"]))
-            del_btn = self._action_btn("🗑  Supprimer", "#475569", "#64748b")
-            del_btn.clicked.connect(lambda: callbacks["delete"](camp["id"]))
-            btn_row.addWidget(resume_btn)
-            btn_row.addWidget(del_btn)
-        else:  # completed / draft
+        else:
+            # Whether "Reprendre" shows depends on real pending recipients,
+            # not the stored status — a paused/cancelled campaign that had
+            # already finished sending everything has nothing left to resume.
+            if pending_count > 0:
+                resume_btn = self._action_btn("▶  Reprendre", "#34d399", "#10b981")
+                resume_btn.clicked.connect(lambda: callbacks["resume"](camp["id"]))
+                btn_row.addWidget(resume_btn)
+            if failed > 0:
+                failed_btn = self._action_btn(f"❌  Échecs ({failed})", "#7f1d1d", "#991b1b")
+                failed_btn.clicked.connect(lambda: callbacks["view_failed"](camp["id"]))
+                btn_row.addWidget(failed_btn)
             del_btn = self._action_btn("🗑  Supprimer", "#475569", "#64748b")
             del_btn.clicked.connect(lambda: callbacks["delete"](camp["id"]))
             btn_row.addWidget(del_btn)
@@ -375,6 +382,135 @@ class CampaignList(QFrame):
             if "✅" in lbl.text():
                 lbl.setText(f"✅ {prog.sent}  ❌ {prog.failed}  📋 {prog.total}")
                 break
+
+
+class FailedRecipientsDialog(QDialog):
+    """Lists the failed recipients of a campaign, lets the user fix a bad
+    phone number inline, and requeues the selected ones for resending."""
+
+    def __init__(self, campaign_id: int, on_resend, parent=None):
+        super().__init__(parent)
+        self._campaign_id = campaign_id
+        self._on_resend = on_resend
+        self._recipients: list[dict] = []
+        self.setWindowTitle("Messages échoués")
+        self.resize(720, 460)
+        self.setStyleSheet("background: #0f172a; color: #e2e8f0;")
+        self._build()
+        self._load()
+
+    def _build(self):
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(18, 16, 18, 16)
+        layout.setSpacing(10)
+
+        title = QLabel("Messages échoués")
+        title.setFont(QFont("Segoe UI", 14, QFont.Weight.Bold))
+        title.setStyleSheet("color: #f1f5f9;")
+        layout.addWidget(title)
+
+        info = QLabel("Corrigez le numéro si besoin, cochez les messages à renvoyer, puis validez.")
+        info.setStyleSheet("color: #94a3b8; font-size: 12px;")
+        info.setWordWrap(True)
+        layout.addWidget(info)
+
+        self._table = QTableWidget(0, 4)
+        self._table.setHorizontalHeaderLabels(["", "Téléphone", "Message", "Erreur"])
+        self._table.verticalHeader().setVisible(False)
+        header = self._table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        self._table.setColumnWidth(1, 150)
+        self._table.setStyleSheet("""
+            QTableWidget { background: #1e293b; border: 1px solid #334155; border-radius: 8px;
+                           gridline-color: #334155; color: #e2e8f0; }
+            QHeaderView::section { background: #0f172a; color: #94a3b8; border: none; padding: 6px; }
+        """)
+        layout.addWidget(self._table, 1)
+
+        btn_row = QHBoxLayout()
+        select_all_btn = QPushButton("Tout sélectionner")
+        select_all_btn.setStyleSheet("color: #94a3b8; background: transparent; border: none;")
+        select_all_btn.clicked.connect(self._select_all)
+        btn_row.addWidget(select_all_btn)
+        btn_row.addStretch()
+        close_btn = QPushButton("Fermer")
+        close_btn.setFixedHeight(36)
+        close_btn.setStyleSheet(
+            "QPushButton { background: #334155; color: #e2e8f0; border-radius: 8px; padding: 0 16px; }"
+            "QPushButton:hover { background: #475569; }"
+        )
+        close_btn.clicked.connect(self.reject)
+        resend_btn = _btn("📤  Renvoyer la sélection", "#34d399", "#10b981")
+        resend_btn.clicked.connect(self._resend_selected)
+        btn_row.addWidget(close_btn)
+        btn_row.addWidget(resend_btn)
+        layout.addLayout(btn_row)
+
+    def _load(self):
+        self._recipients = db.get_failed_recipients(self._campaign_id)
+        self._table.setRowCount(len(self._recipients))
+        for row, r in enumerate(self._recipients):
+            chk = QTableWidgetItem()
+            chk.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled)
+            chk.setCheckState(Qt.CheckState.Unchecked)
+            self._table.setItem(row, 0, chk)
+
+            phone_item = QTableWidgetItem(r["phone"])
+            self._table.setItem(row, 1, phone_item)
+
+            msg_item = QTableWidgetItem(r["message"])
+            msg_item.setFlags(msg_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            self._table.setItem(row, 2, msg_item)
+
+            err_item = QTableWidgetItem(r.get("error_message") or "")
+            err_item.setFlags(err_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            self._table.setItem(row, 3, err_item)
+
+        if not self._recipients:
+            self._table.setRowCount(1)
+            placeholder = QTableWidgetItem("Aucun message échoué pour cette campagne.")
+            placeholder.setFlags(Qt.ItemFlag.NoItemFlags)
+            self._table.setItem(0, 0, placeholder)
+            self._table.setSpan(0, 0, 1, 4)
+
+    def _select_all(self):
+        for row in range(self._table.rowCount()):
+            item = self._table.item(row, 0)
+            if item and (item.flags() & Qt.ItemFlag.ItemIsUserCheckable):
+                item.setCheckState(Qt.CheckState.Checked)
+
+    def _resend_selected(self):
+        ids_to_resend: list[int] = []
+        invalid: list[str] = []
+
+        for row, r in enumerate(self._recipients):
+            chk_item = self._table.item(row, 0)
+            if not chk_item or chk_item.checkState() != Qt.CheckState.Checked:
+                continue
+            phone_item = self._table.item(row, 1)
+            new_phone = normalize_phone(phone_item.text())
+            if not is_valid_phone(new_phone):
+                invalid.append(phone_item.text().strip() or "(vide)")
+                continue
+            if new_phone != r["phone"]:
+                db.update_recipient_phone(r["id"], new_phone)
+            db.requeue_recipient(r["id"])
+            ids_to_resend.append(r["id"])
+
+        if invalid:
+            QMessageBox.warning(
+                self, "Numéros invalides",
+                "Ces numéros sont invalides et n'ont pas été renvoyés :\n" + "\n".join(invalid)
+            )
+
+        if not ids_to_resend:
+            return
+
+        self._on_resend(ids_to_resend)
+        self.accept()
 
 
 class CampaignsPage(QWidget):
@@ -613,6 +749,32 @@ class CampaignsPage(QWidget):
         self._ce.stop_campaign(campaign_id)
         QTimer.singleShot(500, self._refresh_campaigns)
 
+    def _view_failed(self, campaign_id: int):
+        def on_resend(recipient_ids: list[int]):
+            if self._ce.is_running(campaign_id):
+                QMessageBox.information(
+                    self, "Campagne en cours",
+                    "Cette campagne est en cours d'envoi. Les messages corrigés ont été remis "
+                    "en attente et seront envoyés via le bouton 'Reprendre' une fois l'envoi "
+                    "actuel terminé."
+                )
+                self._refresh_campaigns()
+                return
+            if not self._dm.get_ready_devices():
+                QMessageBox.warning(
+                    self, "Aucun appareil connecté",
+                    "Les messages ont été remis en attente, mais aucun appareil GSM n'est prêt. "
+                    "Connectez-en un puis cliquez sur 'Reprendre'."
+                )
+                self._refresh_campaigns()
+                return
+            self._ce.resume_campaign(campaign_id)
+            QTimer.singleShot(500, self._refresh_campaigns)
+
+        dialog = FailedRecipientsDialog(campaign_id, on_resend, parent=self)
+        dialog.exec()
+        self._refresh_campaigns()
+
     def _delete_campaign(self, campaign_id: int):
         reply = QMessageBox.question(
             self, "Confirmer la suppression",
@@ -633,6 +795,7 @@ class CampaignsPage(QWidget):
             "resume": self._resume_campaign,
             "stop": self._stop_campaign,
             "delete": self._delete_campaign,
+            "view_failed": self._view_failed,
         })
         self._refresh_groups()
         self._load_preview_contacts()

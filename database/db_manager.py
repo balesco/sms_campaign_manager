@@ -292,8 +292,23 @@ def update_campaign_status(campaign_id: int, status: str, **kwargs: Any) -> None
 
 
 def get_all_campaigns() -> list[dict]:
+    """Recipient-derived counts (sent_count/failed_count/pending_count) are
+    computed fresh here rather than trusting the campaigns.sent/failed columns,
+    which are only updated while a campaign is actively running — otherwise a
+    manual requeue (see requeue_recipient) would leave the list showing stale
+    numbers until the campaign is started again."""
     with get_connection() as conn:
-        rows = conn.execute("SELECT * FROM campaigns ORDER BY id DESC").fetchall()
+        rows = conn.execute("""
+            SELECT c.*,
+                   (SELECT COUNT(*) FROM campaign_recipients cr
+                    WHERE cr.campaign_id = c.id AND cr.status = 'sent') AS sent_count,
+                   (SELECT COUNT(*) FROM campaign_recipients cr
+                    WHERE cr.campaign_id = c.id AND cr.status = 'failed') AS failed_count,
+                   (SELECT COUNT(*) FROM campaign_recipients cr
+                    WHERE cr.campaign_id = c.id AND cr.status IN ('pending', 'retry')) AS pending_count
+            FROM campaigns c
+            ORDER BY c.id DESC
+        """).fetchall()
         return [dict(r) for r in rows]
 
 
@@ -356,6 +371,34 @@ def update_recipient_status(recipient_id: int, status: str, device_port: str | N
                 sent_at = CASE WHEN ? = 'sent' THEN datetime('now') ELSE sent_at END
             WHERE id = ?
         """, (status, device_port, error, status, recipient_id))
+
+
+def get_failed_recipients(campaign_id: int) -> list[dict]:
+    with get_connection() as conn:
+        rows = conn.execute(
+            "SELECT * FROM campaign_recipients WHERE campaign_id = ? AND status = 'failed' ORDER BY id",
+            (campaign_id,)
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def update_recipient_phone(recipient_id: int, phone: str) -> None:
+    with get_connection() as conn:
+        conn.execute(
+            "UPDATE campaign_recipients SET phone = ? WHERE id = ?",
+            (phone.strip(), recipient_id)
+        )
+
+
+def requeue_recipient(recipient_id: int) -> None:
+    """Put a failed recipient back to 'pending' so the next start/resume
+    picks it up again — used when the user corrects a bad number and wants
+    to resend without recreating the whole campaign."""
+    with get_connection() as conn:
+        conn.execute(
+            "UPDATE campaign_recipients SET status = 'pending', error_message = NULL WHERE id = ?",
+            (recipient_id,)
+        )
 
 
 # ─── Logs ─────────────────────────────────────────────────────────────────────
